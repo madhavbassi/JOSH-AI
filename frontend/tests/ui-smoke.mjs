@@ -8,14 +8,40 @@ const browser = await chromium.launch({
 });
 const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1 });
 const errors = [];
+const chatRequests = [];
+let expectValidationResponse = false;
 page.on('pageerror', (error) => errors.push(error.message));
-page.on('console', (message) => { if (message.type() === 'error') errors.push(message.text()); });
+page.on('console', (message) => {
+  if (
+    message.type() === 'error'
+    && !(expectValidationResponse && message.text().includes('status of 422'))
+  ) {
+    errors.push(message.text());
+  }
+});
 
 try {
   await page.route('**/test-chat', async (route) => {
     const request = route.request();
     const data = request.postDataJSON();
-    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ answer: `Test answer for: ${data.question}` }) });
+    chatRequests.push(data);
+    if (data.question === 'Trigger validation error') {
+      await route.fulfill({
+        status: 422,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          detail: [{
+            loc: ['body', 'history', 0, 'content'],
+            msg: 'String should have at most 4000 characters',
+          }],
+        }),
+      });
+      return;
+    }
+    const answer = data.question === 'Long reply test'
+      ? 'x'.repeat(4500)
+      : `Test answer for: ${data.question}`;
+    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ answer }) });
   });
   await page.goto(baseUrl, { waitUntil: 'networkidle' });
   await sleep(1600);
@@ -47,6 +73,37 @@ try {
   await input.press('Enter');
   await page.getByText('Test answer for: Check the composer submission').waitFor();
   const composerSubmitPassed = true;
+  await input.fill("Tell me about Madhav's projects.");
+  await input.press('Enter');
+  await page.getByText("Test answer for: Tell me about Madhav's projects.").waitFor();
+  await input.fill('Which one uses TF-IDF?');
+  await input.press('Enter');
+  await page.getByText('Test answer for: Which one uses TF-IDF?').waitFor();
+  const followUpHistory = chatRequests.at(-1)?.history;
+  const conversationHistoryPassed = Array.isArray(followUpHistory)
+    && followUpHistory.some((message) => message.content === "Tell me about Madhav's projects.")
+    && followUpHistory.some((message) => message.content === "Test answer for: Tell me about Madhav's projects.");
+  await input.fill('Long reply test');
+  await input.press('Enter');
+  await page.waitForFunction(() => {
+    const answers = document.querySelectorAll('.message-row.assistant .message-bubble');
+    return answers.length > 0 && answers[answers.length - 1].textContent.length === 4500;
+  });
+  await input.fill('Follow up after long reply');
+  await input.press('Enter');
+  await page.getByText('Test answer for: Follow up after long reply').waitFor();
+  const boundedHistoryPassed = chatRequests.at(-1)?.history
+    ?.some((message) => message.content.length === 4000) ?? false;
+  expectValidationResponse = true;
+  await input.fill('Trigger validation error');
+  await input.press('Enter');
+  await page.getByText(
+    'Request validation failed: history.0.content: String should have at most 4000 characters',
+  ).waitFor();
+  expectValidationResponse = false;
+  const structuredApiErrorPassed = await page.getByText(
+    'Request validation failed: history.0.content: String should have at most 4000 characters',
+  ).count() > 0;
   await page.screenshot({ path: 'screenshots/josh-conversation-test.png', fullPage: false });
 
   await page.setViewportSize({ width: 390, height: 844 });
@@ -59,8 +116,8 @@ try {
   await page.screenshot({ path: 'screenshots/josh-mobile-390x844.png', fullPage: false });
   const noHorizontalOverflow = mobileLayout.scrollWidth <= mobileLayout.viewport.width;
   const noErrors = errors.length === 0;
-  console.log(JSON.stringify({ desktopLayout, mobileLayout, allSuggestedQuestionsPassed, suggestedQuestionResults, composerSubmitPassed, noHorizontalOverflow, noErrors, errors }, null, 2));
-  if (!allSuggestedQuestionsPassed || !noHorizontalOverflow || !noErrors) process.exitCode = 1;
+  console.log(JSON.stringify({ desktopLayout, mobileLayout, allSuggestedQuestionsPassed, suggestedQuestionResults, composerSubmitPassed, conversationHistoryPassed, boundedHistoryPassed, structuredApiErrorPassed, noHorizontalOverflow, noErrors, errors }, null, 2));
+  if (!allSuggestedQuestionsPassed || !conversationHistoryPassed || !boundedHistoryPassed || !structuredApiErrorPassed || !noHorizontalOverflow || !noErrors) process.exitCode = 1;
 } finally {
   await browser.close();
 }

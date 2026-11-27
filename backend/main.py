@@ -2,6 +2,7 @@
 import os
 import traceback
 import json
+from typing import Literal
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -13,7 +14,7 @@ from pydantic import BaseModel, Field
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
-from .rag import retrieve, ask_llm
+from .rag import ask_llm, is_code_generation_request, is_greeting, retrieve
 
 
 # --------------------------------------------------
@@ -58,10 +59,22 @@ app.add_middleware(
 # 3. REQUEST MODELS
 # --------------------------------------------------
 
+class ChatMessage(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str = Field(
+        min_length=1,
+        max_length=4000
+    )
+
+
 class ChatRequest(BaseModel):
     question: str = Field(
         min_length=1,
         max_length=1000
+    )
+    history: list[ChatMessage] = Field(
+        default_factory=list,
+        max_length=12
     )
 
 
@@ -104,10 +117,41 @@ def chat(request: ChatRequest):
             detail="Question cannot be empty."
         )
 
+    if is_greeting(query):
+        return {
+            "answer": (
+                "Hi! I'm JOSH, Madhav's personal assistant. I can help with "
+                "questions about his education, projects, skills, and experience. "
+                "What would you like to know?"
+            ),
+            "sources": [],
+        }
+
+    if is_code_generation_request(query):
+        return {
+            "answer": (
+                "I'm JOSH, Madhav's professional profile assistant, so I can't "
+                "write general-purpose code. I can help with questions about his "
+                "background, education, skills, projects, and experience."
+            ),
+            "sources": [],
+        }
+
     try:
+        history = [
+            {"role": message.role, "content": message.content}
+            for message in request.history
+        ]
+        retrieval_query = "\n".join(
+            [
+                *(f"{message['role']}: {message['content']}" for message in history[-4:]),
+                f"user: {query}",
+            ]
+        )
+
         # Retrieve relevant knowledge chunks
         retrieved_chunks = retrieve(
-            query,
+            retrieval_query,
             top_k=4
         )
 
@@ -120,7 +164,8 @@ def chat(request: ChatRequest):
         # Generate answer using Groq
         answer = ask_llm(
             query,
-            context
+            context,
+            history
         )
 
         return {

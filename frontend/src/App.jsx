@@ -24,6 +24,53 @@ const apiUrl = import.meta.env.VITE_CHAT_API_URL?.trim();
 const requestField = import.meta.env.VITE_CHAT_REQUEST_FIELD?.trim() || 'question';
 const responseField = import.meta.env.VITE_CHAT_RESPONSE_FIELD?.trim() || 'answer';
 const resumeUrl = import.meta.env.VITE_RESUME_URL?.trim();
+const MAX_HISTORY_MESSAGES = 12;
+const MAX_HISTORY_CONTENT_LENGTH = 4000;
+
+function formatApiError(detail) {
+  if (typeof detail === 'string') return detail;
+  if (Array.isArray(detail)) {
+    const messages = detail.map((item) => {
+      if (typeof item === 'string') return item;
+      if (!item || typeof item !== 'object') return '';
+      const message = typeof item.msg === 'string' ? item.msg : 'Invalid request.';
+      const location = Array.isArray(item.loc)
+        ? item.loc.filter((part) => part !== 'body').join('.')
+        : '';
+      return location ? `${location}: ${message}` : message;
+    }).filter(Boolean);
+    return messages.length ? `Request validation failed: ${messages.join('; ')}` : '';
+  }
+  if (detail && typeof detail === 'object') {
+    if (typeof detail.message === 'string') return detail.message;
+    if (typeof detail.msg === 'string') return detail.msg;
+    return JSON.stringify(detail);
+  }
+  return '';
+}
+
+function getConversationHistory(messages) {
+  const completedMessages = [];
+  for (let index = 0; index + 1 < messages.length; index += 2) {
+    const userMessage = messages[index];
+    const assistantMessage = messages[index + 1];
+    if (
+      userMessage.role === 'user'
+      && assistantMessage.role === 'assistant'
+      && !userMessage.error
+      && !assistantMessage.error
+    ) {
+      completedMessages.push(userMessage, assistantMessage);
+    }
+  }
+
+  return completedMessages
+    .slice(-MAX_HISTORY_MESSAGES)
+    .map(({ role, text }) => ({
+      role,
+      content: text.slice(0, MAX_HISTORY_CONTENT_LENGTH),
+    }));
+}
 
 function valueAtPath(value, path) {
   return path.split('.').filter(Boolean).reduce((current, key) => current?.[key], value);
@@ -58,6 +105,7 @@ function App() {
     setNotice('');
     setDraft('');
     setMessages((current) => [...current, { role: 'user', text: question }]);
+    const history = getConversationHistory(messages);
 
     if (!apiUrl) {
       setMessages((current) => [...current, {
@@ -73,7 +121,7 @@ function App() {
       const response = await fetch(apiUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
-        body: JSON.stringify({ [requestField]: question }),
+        body: JSON.stringify({ [requestField]: question, history }),
       });
 
       const raw = await response.text();
@@ -85,7 +133,9 @@ function App() {
       }
 
       if (!response.ok) {
-        const detail = typeof payload === 'object' ? payload?.detail || payload?.error : '';
+        const detail = typeof payload === 'object'
+          ? formatApiError(payload?.detail || payload?.error)
+          : '';
         throw new Error(detail || `The chat service returned HTTP ${response.status}.`);
       }
 
